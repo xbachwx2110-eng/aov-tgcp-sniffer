@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -73,12 +74,21 @@ static int prepend_rebindings(struct rebindings_entry **head,
     return 0;
 }
 
+static int make_writable(void *addr) {
+    vm_address_t page = trunc_page((vm_address_t)addr);
+    kern_return_t kr = vm_protect(
+        mach_task_self(), page, vm_page_size, FALSE,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    return (kr == KERN_SUCCESS) ? 0 : -1;
+}
+
 static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            section_t *section,
                                            intptr_t slide,
                                            nlist_t *symtab,
                                            char *strtab,
-                                           uint32_t *indirect_symtab) {
+                                           uint32_t *indirect_symtab,
+                                           int is_const_seg) {
     uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
     void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
     for (uint i = 0; i < section->size / sizeof(void *); i++) {
@@ -94,6 +104,9 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
         while (cur) {
             for (size_t j = 0; j < cur->rebindings_nel; j++) {
                 if (strlen(symbol_name) > 1 && strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
+                    if (is_const_seg && make_writable(&indirect_symbol_bindings[i]) != 0) {
+                        goto symbol_loop;
+                    }
                     if (cur->rebindings[j].replaced != NULL &&
                         indirect_symbol_bindings[i] != cur->rebindings[j].replacement) {
                         *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
@@ -112,7 +125,11 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
     Dl_info info;
-    if (dladdr(header, &info) == 0) return;
+    if (dladdr(header, &info) == 0 || !info.dli_fname) return;
+    // Only hook binaries inside the app bundle (skip iOS system / dyld shared cache)
+    if (strstr(info.dli_fname, ".app/") == NULL || strstr(info.dli_fname, "tgcp_sniffer") != NULL) {
+        return;
+    }
 
     segment_command_t *cur_seg_cmd;
     segment_command_t *linkedit_segment = NULL;
@@ -150,11 +167,13 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                 strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) {
                 continue;
             }
+            int is_const = (strcmp(cur_seg_cmd->segname, "__DATA_CONST") == 0);
             for (uint j = 0; j < cur_seg_cmd->nsects; j++) {
                 section_t *sect = (section_t *)(cur + sizeof(segment_command_t)) + j;
                 if ((sect->flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS ||
                     (sect->flags & SECTION_TYPE) == S_NON_LAZY_SYMBOL_POINTERS) {
-                    perform_rebinding_with_section(rebindings, sect, slide, symtab, strtab, indirect_symtab);
+                    perform_rebinding_with_section(
+                        rebindings, sect, slide, symtab, strtab, indirect_symtab, is_const);
                 }
             }
         }
