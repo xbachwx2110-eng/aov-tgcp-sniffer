@@ -1,0 +1,9 @@
+.env.bot
+bot_data.db*
+bot_results/
+checked_accounts.txt
+__pycache__/
+accounts_cache/
+.dd_chrome_profile/
+datadome_cookie.json
+*.ckpt64

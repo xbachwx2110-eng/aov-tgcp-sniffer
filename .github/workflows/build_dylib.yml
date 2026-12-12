@@ -1,0 +1,28 @@
+name: Build iOS tgcp_sniffer.dylib
+
+on:
+  push:
+    paths:
+      - 'ios_dylib/**'
+      - '.github/workflows/build_dylib.yml'
+  workflow_dispatch:
+
+jobs:
+  build-dylib:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build tgcp_sniffer.dylib (arm64)
+        working-directory: ios_dylib
+        run: |
+          make clean || true
+          make
+          file tgcp_sniffer.dylib
+
+      - name: Upload tgcp_sniffer.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgcp_sniffer-ios-arm64
+          path: ios_dylib/tgcp_sniffer.dylib
