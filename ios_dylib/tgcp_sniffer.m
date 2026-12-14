@@ -11,6 +11,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <CommonCrypto/CommonCryptor.h>
 #import <arpa/inet.h>
 #import <dlfcn.h>
 #import <execinfo.h>
@@ -776,6 +777,35 @@ static ssize_t hook_recvfrom(int fd, void *buf, size_t len, int flags, struct so
     return ret;
 }
 
+static CCCryptorStatus (*orig_CCCrypt)(
+    CCOperation op, CCAlgorithm alg, CCOptions options,
+    const void *key, size_t keyLength, const void *iv,
+    const void *dataIn, size_t dataInLength,
+    void *dataOut, size_t dataOutCapacity, size_t *dataOutMoved) = NULL;
+
+static CCCryptorStatus hook_CCCrypt(
+    CCOperation op, CCAlgorithm alg, CCOptions options,
+    const void *key, size_t keyLength, const void *iv,
+    const void *dataIn, size_t dataInLength,
+    void *dataOut, size_t dataOutCapacity, size_t *dataOutMoved) {
+    CCCryptorStatus st = orig_CCCrypt
+        ? orig_CCCrypt(op, alg, options, key, keyLength, iv, dataIn, dataInLength, dataOut, dataOutCapacity, dataOutMoved)
+        : kCCUnimplemented;
+    if (st == kCCSuccess && alg == kCCAlgorithmAES128) {
+        const uint8_t *plain = (op == kCCEncrypt) ? (const uint8_t *)dataIn : (const uint8_t *)dataOut;
+        size_t plen = (op == kCCEncrypt) ? dataInLength : (dataOutMoved ? *dataOutMoved : 0);
+        if (plain && plen >= 4 && plen <= 65536) {
+            AovSpyEntry *e = [[AovSpyEntry alloc] init];
+            e.timestamp = AovNowString();
+            e.tag = (op == kCCEncrypt) ? @"AES_ENC" : @"AES_DEC";
+            e.summary = [NSString stringWithFormat:@"AES len=%zu", plen];
+            e.detailText = AovHexDump(plain, plen, 512);
+            [[AovSpyStore shared] addSocketEntry:e];
+        }
+    }
+    return st;
+}
+
 static id (*orig_dataTaskReq)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)) = NULL;
 static id hook_dataTaskReq(id self, SEL _cmd, NSURLRequest *req, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
     NSString *urlStr = req.URL.absoluteString ?: @"(nil)";
@@ -875,6 +905,7 @@ static void AovSnifferInit(void) {
         {"recv", (void *)hook_recv, (void **)&orig_recv},
         {"sendto", (void *)hook_sendto, (void **)&orig_sendto},
         {"recvfrom", (void *)hook_recvfrom, (void **)&orig_recvfrom},
+        {"CCCrypt", (void *)hook_CCCrypt, (void **)&orig_CCCrypt},
     };
     safe_rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
 
