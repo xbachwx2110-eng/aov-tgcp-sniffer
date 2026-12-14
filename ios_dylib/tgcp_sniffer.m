@@ -1,11 +1,11 @@
 /*
- * tgcp_sniffer.m — Standalone Floating UI Spy Logger + Crash Catcher for AoV IPA
- * Modeled after WxAppSpyLogger.m:
- * - Floating draggable "SPY" button over the app
- * - 2 Tabs: [1] TGCP / Socket & Crash | [2] HTTP / API
- * - Search, Tap-to-View-Detail, Copy, Export (.TXT / Share Sheet)
+ * tgcp_sniffer.m — AoV (Liên Quân Mobile) Floating Spy Logger + Crash Catcher (.dylib)
+ * Modeled after WxAppSpyLogger.m, tailored for Liên Quân Mobile (Unity/TGCP):
+ * - Floating draggable "AOV" button over the game
+ * - 3 Tabs: [1] Thao tác App (Touch/UI/File/Crash) | [2] TGCP / Socket | [3] HTTP / API
+ * - Search, Tap-to-View-Detail, Copy, Export (.TXT via Share Sheet)
  * - Crash Logger (NSException + POSIX signals) -> Documents/TgcpSpyLogs/last_crash.txt
- * - Safe fishhook (only .app/ images + vm_protect on __DATA_CONST) + NSURLSession swizzling
+ * - Safe fishhook (only .app/ images + vm_protect on __DATA_CONST) + ObjC swizzling
  */
 
 #import <UIKit/UIKit.h>
@@ -29,13 +29,13 @@
 #import <sys/socket.h>
 #import <unistd.h>
 
-static NSString * const kTgcpSpyUpdatedNotification = @"TgcpSpyUpdatedNotification";
-static const NSInteger kTgcpSpyBtnTag = 16411401;
-static const NSUInteger kTgcpMaxEntries = 2000;
+static NSString * const kAovSpyUpdatedNotification = @"AovSpyUpdatedNotification";
+static const NSInteger kAovSpyBtnTag = 16411401;
+static const NSUInteger kAovMaxEntries = 2500;
 
 #pragma mark - Helpers
 
-static NSString *TgcpNowString(void) {
+static NSString *AovNowString(void) {
     static NSDateFormatter *fmt = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -45,7 +45,7 @@ static NSString *TgcpNowString(void) {
     return [fmt stringFromDate:[NSDate date]];
 }
 
-static NSString *TgcpHexDump(const uint8_t *bytes, NSUInteger length, NSUInteger maxPreview) {
+static NSString *AovHexDump(const uint8_t *bytes, NSUInteger length, NSUInteger maxPreview) {
     if (!bytes || length == 0) return @"(trống)";
     NSUInteger previewLen = MIN(length, maxPreview);
     NSMutableString *out = [NSMutableString stringWithFormat:@"Length: %lu bytes\n", (unsigned long)length];
@@ -69,7 +69,7 @@ static NSString *TgcpHexDump(const uint8_t *bytes, NSUInteger length, NSUInteger
     return [out copy];
 }
 
-static NSString *TgcpFormatData(NSData *data) {
+static NSString *AovFormatData(NSData *data) {
     if (!data || data.length == 0) return @"(trống)";
     NSUInteger maxLen = 65536;
     NSData *slice = data.length > maxLen ? [data subdataWithRange:NSMakeRange(0, maxLen)] : data;
@@ -84,42 +84,45 @@ static NSString *TgcpFormatData(NSData *data) {
     }
     NSString *utf8 = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding];
     if (utf8) return utf8;
-    return TgcpHexDump((const uint8_t *)slice.bytes, slice.length, 512);
+    return AovHexDump((const uint8_t *)slice.bytes, slice.length, 512);
 }
 
 #pragma mark - Models & Store
 
-@interface TgcpSpyEntry : NSObject
+@interface AovSpyEntry : NSObject
 @property (nonatomic, copy) NSString *timestamp;
-@property (nonatomic, copy) NSString *tag;      // SEND / RECV / CONN / CRASH / HTTP
+@property (nonatomic, copy) NSString *tag;      // TOUCH / UI / FILE / CRASH / CONN / SEND / RECV / HTTP
 @property (nonatomic, copy) NSString *summary;
 @property (nonatomic, copy) NSString *detailText;
 @end
 
-@implementation TgcpSpyEntry
+@implementation AovSpyEntry
 @end
 
-@interface TgcpSpyStore : NSObject
-@property (nonatomic, strong) NSMutableArray<TgcpSpyEntry *> *socketEntries;
-@property (nonatomic, strong) NSMutableArray<TgcpSpyEntry *> *httpEntries;
+@interface AovSpyStore : NSObject
+@property (nonatomic, strong) NSMutableArray<AovSpyEntry *> *actionEntries;
+@property (nonatomic, strong) NSMutableArray<AovSpyEntry *> *socketEntries;
+@property (nonatomic, strong) NSMutableArray<AovSpyEntry *> *httpEntries;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, copy) NSString *logFilePath;
 + (instancetype)shared;
-- (void)addSocketEntry:(TgcpSpyEntry *)entry;
-- (void)addHttpEntry:(TgcpSpyEntry *)entry;
-- (NSArray<TgcpSpyEntry *> *)snapshotSockets;
-- (NSArray<TgcpSpyEntry *> *)snapshotHttp;
+- (void)addActionEntry:(AovSpyEntry *)entry;
+- (void)addSocketEntry:(AovSpyEntry *)entry;
+- (void)addHttpEntry:(AovSpyEntry *)entry;
+- (NSArray<AovSpyEntry *> *)snapshotActions;
+- (NSArray<AovSpyEntry *> *)snapshotSockets;
+- (NSArray<AovSpyEntry *> *)snapshotHttp;
 - (void)clearAll;
 - (NSString *)exportAllText;
 @end
 
-@implementation TgcpSpyStore
+@implementation AovSpyStore
 
 + (instancetype)shared {
-    static TgcpSpyStore *s = nil;
+    static AovSpyStore *s = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        s = [[TgcpSpyStore alloc] init];
+        s = [[AovSpyStore alloc] init];
     });
     return s;
 }
@@ -127,9 +130,10 @@ static NSString *TgcpFormatData(NSData *data) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _actionEntries = [NSMutableArray array];
         _socketEntries = [NSMutableArray array];
         _httpEntries = [NSMutableArray array];
-        _queue = dispatch_queue_create("com.aov.tgcpspy.store", DISPATCH_QUEUE_SERIAL);
+        _queue = dispatch_queue_create("com.aov.spy.store", DISPATCH_QUEUE_SERIAL);
         NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
         NSString *dir = [docs stringByAppendingPathComponent:@"TgcpSpyLogs"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -149,51 +153,60 @@ static NSString *TgcpFormatData(NSData *data) {
 
 - (void)notifyUpdated {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:kTgcpSpyUpdatedNotification object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:kAovSpyUpdatedNotification object:nil];
     });
 }
 
-- (void)addSocketEntry:(TgcpSpyEntry *)entry {
+- (void)addActionEntry:(AovSpyEntry *)entry {
     if (!entry) return;
     dispatch_async(self.queue, ^{
-        [self.socketEntries insertObject:entry atIndex:0];
-        if (self.socketEntries.count > kTgcpMaxEntries) {
-            [self.socketEntries removeLastObject];
-        }
+        [self.actionEntries insertObject:entry atIndex:0];
+        if (self.actionEntries.count > kAovMaxEntries) [self.actionEntries removeLastObject];
         [self appendDiskLine:[NSString stringWithFormat:@"[%@] [%@] %@", entry.timestamp, entry.tag, entry.summary]];
         [self notifyUpdated];
     });
 }
 
-- (void)addHttpEntry:(TgcpSpyEntry *)entry {
+- (void)addSocketEntry:(AovSpyEntry *)entry {
     if (!entry) return;
     dispatch_async(self.queue, ^{
-        [self.httpEntries insertObject:entry atIndex:0];
-        if (self.httpEntries.count > kTgcpMaxEntries) {
-            [self.httpEntries removeLastObject];
-        }
+        [self.socketEntries insertObject:entry atIndex:0];
+        if (self.socketEntries.count > kAovMaxEntries) [self.socketEntries removeLastObject];
+        [self appendDiskLine:[NSString stringWithFormat:@"[%@] [%@] %@", entry.timestamp, entry.tag, entry.summary]];
         [self notifyUpdated];
     });
 }
 
-- (NSArray<TgcpSpyEntry *> *)snapshotSockets {
-    __block NSArray *copy = nil;
-    dispatch_sync(self.queue, ^{
-        copy = [self.socketEntries copy];
+- (void)addHttpEntry:(AovSpyEntry *)entry {
+    if (!entry) return;
+    dispatch_async(self.queue, ^{
+        [self.httpEntries insertObject:entry atIndex:0];
+        if (self.httpEntries.count > kAovMaxEntries) [self.httpEntries removeLastObject];
+        [self notifyUpdated];
     });
+}
+
+- (NSArray<AovSpyEntry *> *)snapshotActions {
+    __block NSArray *copy = nil;
+    dispatch_sync(self.queue, ^{ copy = [self.actionEntries copy]; });
     return copy ?: @[];
 }
 
-- (NSArray<TgcpSpyEntry *> *)snapshotHttp {
+- (NSArray<AovSpyEntry *> *)snapshotSockets {
     __block NSArray *copy = nil;
-    dispatch_sync(self.queue, ^{
-        copy = [self.httpEntries copy];
-    });
+    dispatch_sync(self.queue, ^{ copy = [self.socketEntries copy]; });
+    return copy ?: @[];
+}
+
+- (NSArray<AovSpyEntry *> *)snapshotHttp {
+    __block NSArray *copy = nil;
+    dispatch_sync(self.queue, ^{ copy = [self.httpEntries copy]; });
     return copy ?: @[];
 }
 
 - (void)clearAll {
     dispatch_async(self.queue, ^{
+        [self.actionEntries removeAllObjects];
         [self.socketEntries removeAllObjects];
         [self.httpEntries removeAllObjects];
         [self notifyUpdated];
@@ -202,12 +215,16 @@ static NSString *TgcpFormatData(NSData *data) {
 
 - (NSString *)exportAllText {
     NSMutableString *sb = [NSMutableString string];
-    [sb appendString:@"=== TGCP / SOCKET LOGS ===\n"];
-    for (TgcpSpyEntry *e in [self snapshotSockets]) {
+    [sb appendString:@"=== THAO TÁC APP (TOUCH / UI / FILE / CRASH) ===\n"];
+    for (AovSpyEntry *e in [self snapshotActions]) {
+        [sb appendFormat:@"[%@] [%@] %@\n%@\n------------------------\n", e.timestamp, e.tag, e.summary, e.detailText ?: @""];
+    }
+    [sb appendString:@"\n=== TGCP / SOCKET LOGS ===\n"];
+    for (AovSpyEntry *e in [self snapshotSockets]) {
         [sb appendFormat:@"[%@] [%@] %@\n%@\n------------------------\n", e.timestamp, e.tag, e.summary, e.detailText ?: @""];
     }
     [sb appendString:@"\n=== HTTP / API LOGS ===\n"];
-    for (TgcpSpyEntry *e in [self snapshotHttp]) {
+    for (AovSpyEntry *e in [self snapshotHttp]) {
         [sb appendFormat:@"[%@] [%@] %@\n%@\n------------------------\n", e.timestamp, e.tag, e.summary, e.detailText ?: @""];
     }
     return [sb copy];
@@ -215,14 +232,14 @@ static NSString *TgcpFormatData(NSData *data) {
 
 @end
 
-#pragma mark - Detail & Main Viewer UI (Modeled after WxAppSpyLogger)
+#pragma mark - Detail & 3-Tab Main Viewer UI
 
-@interface TgcpSpyDetailVC : UIViewController
+@interface AovSpyDetailVC : UIViewController
 @property (nonatomic, copy) NSString *titleText;
 @property (nonatomic, copy) NSString *bodyText;
 @end
 
-@implementation TgcpSpyDetailVC
+@implementation AovSpyDetailVC
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
@@ -241,21 +258,22 @@ static NSString *TgcpFormatData(NSData *data) {
 }
 @end
 
-@interface TgcpSpyViewerVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
+@interface AovSpyViewerVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UISegmentedControl *tabSegment;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) NSArray<TgcpSpyEntry *> *filteredSockets;
-@property (nonatomic, strong) NSArray<TgcpSpyEntry *> *filteredHttp;
+@property (nonatomic, strong) NSArray<AovSpyEntry *> *filteredActions;
+@property (nonatomic, strong) NSArray<AovSpyEntry *> *filteredSockets;
+@property (nonatomic, strong) NSArray<AovSpyEntry *> *filteredHttp;
 @property (nonatomic, copy) NSString *searchQuery;
 @end
 
-@implementation TgcpSpyViewerVC
+@implementation AovSpyViewerVC
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.title = @"TGCP Spy Logger";
+    self.title = @"AoV Spy Logger";
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(onClose)];
@@ -265,14 +283,14 @@ static NSString *TgcpFormatData(NSData *data) {
         initWithTitle:@"Xóa" style:UIBarButtonItemStylePlain target:self action:@selector(onClear)];
     self.navigationItem.rightBarButtonItems = @[exportBtn, clearBtn];
 
-    self.tabSegment = [[UISegmentedControl alloc] initWithItems:@[@"TGCP / Socket", @"HTTP / API"]];
+    self.tabSegment = [[UISegmentedControl alloc] initWithItems:@[@"Thao tác", @"TGCP", @"HTTP"]];
     self.tabSegment.selectedSegmentIndex = 0;
     self.tabSegment.translatesAutoresizingMaskIntoConstraints = NO;
     [self.tabSegment addTarget:self action:@selector(onTabChanged) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:self.tabSegment];
 
     self.searchBar = [[UISearchBar alloc] init];
-    self.searchBar.placeholder = @"Tìm MsgID, IP, URL, Hex...";
+    self.searchBar.placeholder = @"Tìm Touch, File, IP, Hex, URL...";
     self.searchBar.delegate = self;
     self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.searchBar];
@@ -299,7 +317,7 @@ static NSString *TgcpFormatData(NSData *data) {
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadData) name:kTgcpSpyUpdatedNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadData) name:kAovSpyUpdatedNotification object:nil];
     [self reloadData];
 }
 
@@ -308,13 +326,13 @@ static NSString *TgcpFormatData(NSData *data) {
 }
 
 - (void)onClose { [self dismissViewControllerAnimated:YES completion:nil]; }
-- (void)onClear { [[TgcpSpyStore shared] clearAll]; }
+- (void)onClear { [[AovSpyStore shared] clearAll]; }
 - (void)onTabChanged { [self.tableView reloadData]; }
 
 - (void)onExport {
-    NSString *txt = [[TgcpSpyStore shared] exportAllText];
+    NSString *txt = [[AovSpyStore shared] exportAllText];
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
-    NSString *path = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"tgcp_export_%ld.txt", (long)[[NSDate date] timeIntervalSince1970]]];
+    NSString *path = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"aov_spy_%ld.txt", (long)[[NSDate date] timeIntervalSince1970]]];
     [txt writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     NSURL *url = [NSURL fileURLWithPath:path];
     UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
@@ -330,35 +348,41 @@ static NSString *TgcpFormatData(NSData *data) {
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar { [searchBar resignFirstResponder]; }
 
+- (NSArray<AovSpyEntry *> *)filterList:(NSArray<AovSpyEntry *> *)src query:(NSString *)q {
+    if (q.length == 0) return src;
+    NSMutableArray *out = [NSMutableArray array];
+    for (AovSpyEntry *e in src) {
+        NSString *blob = [NSString stringWithFormat:@"%@ %@ %@", e.tag, e.summary, e.detailText].lowercaseString;
+        if ([blob containsString:q]) [out addObject:e];
+    }
+    return out;
+}
+
 - (void)reloadData {
-    NSArray<TgcpSpyEntry *> *socks = [[TgcpSpyStore shared] snapshotSockets];
-    NSArray<TgcpSpyEntry *> *https = [[TgcpSpyStore shared] snapshotHttp];
-    [self.tabSegment setTitle:[NSString stringWithFormat:@"TGCP / Socket (%lu)", (unsigned long)socks.count] forSegmentAtIndex:0];
-    [self.tabSegment setTitle:[NSString stringWithFormat:@"HTTP / API (%lu)", (unsigned long)https.count] forSegmentAtIndex:1];
+    NSArray<AovSpyEntry *> *acts = [[AovSpyStore shared] snapshotActions];
+    NSArray<AovSpyEntry *> *socks = [[AovSpyStore shared] snapshotSockets];
+    NSArray<AovSpyEntry *> *https = [[AovSpyStore shared] snapshotHttp];
+
+    [self.tabSegment setTitle:[NSString stringWithFormat:@"Thao tác (%lu)", (unsigned long)acts.count] forSegmentAtIndex:0];
+    [self.tabSegment setTitle:[NSString stringWithFormat:@"TGCP (%lu)", (unsigned long)socks.count] forSegmentAtIndex:1];
+    [self.tabSegment setTitle:[NSString stringWithFormat:@"HTTP (%lu)", (unsigned long)https.count] forSegmentAtIndex:2];
 
     NSString *q = self.searchQuery.lowercaseString;
-    if (q.length == 0) {
-        self.filteredSockets = socks;
-        self.filteredHttp = https;
-    } else {
-        NSMutableArray *fs = [NSMutableArray array];
-        for (TgcpSpyEntry *e in socks) {
-            NSString *blob = [NSString stringWithFormat:@"%@ %@ %@", e.tag, e.summary, e.detailText].lowercaseString;
-            if ([blob containsString:q]) [fs addObject:e];
-        }
-        NSMutableArray *fh = [NSMutableArray array];
-        for (TgcpSpyEntry *e in https) {
-            NSString *blob = [NSString stringWithFormat:@"%@ %@ %@", e.tag, e.summary, e.detailText].lowercaseString;
-            if ([blob containsString:q]) [fh addObject:e];
-        }
-        self.filteredSockets = fs;
-        self.filteredHttp = fh;
-    }
+    self.filteredActions = [self filterList:acts query:q];
+    self.filteredSockets = [self filterList:socks query:q];
+    self.filteredHttp = [self filterList:https query:q];
     [self.tableView reloadData];
 }
 
+- (NSArray<AovSpyEntry *> *)currentList {
+    NSInteger idx = self.tabSegment.selectedSegmentIndex;
+    if (idx == 0) return self.filteredActions;
+    if (idx == 1) return self.filteredSockets;
+    return self.filteredHttp;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (self.tabSegment.selectedSegmentIndex == 0) ? self.filteredSockets.count : self.filteredHttp.count;
+    return [self currentList].count;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -366,16 +390,15 @@ static NSString *TgcpFormatData(NSData *data) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"TgcpCell"];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AovCell"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"TgcpCell"];
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AovCell"];
         cell.textLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightBold];
         cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
         cell.detailTextLabel.numberOfLines = 2;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     }
-    NSArray<TgcpSpyEntry *> *arr = (self.tabSegment.selectedSegmentIndex == 0) ? self.filteredSockets : self.filteredHttp;
-    TgcpSpyEntry *e = arr[indexPath.row];
+    AovSpyEntry *e = [self currentList][indexPath.row];
     cell.textLabel.text = [NSString stringWithFormat:@"[%@] %@", e.tag, e.summary];
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ | %@", e.timestamp, e.detailText ?: @""];
     if ([e.tag isEqualToString:@"CRASH"]) {
@@ -384,6 +407,8 @@ static NSString *TgcpFormatData(NSData *data) {
         cell.textLabel.textColor = [UIColor systemOrangeColor];
     } else if ([e.tag isEqualToString:@"RECV"]) {
         cell.textLabel.textColor = [UIColor systemGreenColor];
+    } else if ([e.tag isEqualToString:@"TOUCH"] || [e.tag isEqualToString:@"UI"]) {
+        cell.textLabel.textColor = [UIColor systemCyanColor];
     } else {
         cell.textLabel.textColor = [UIColor labelColor];
     }
@@ -392,9 +417,8 @@ static NSString *TgcpFormatData(NSData *data) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSArray<TgcpSpyEntry *> *arr = (self.tabSegment.selectedSegmentIndex == 0) ? self.filteredSockets : self.filteredHttp;
-    TgcpSpyEntry *e = arr[indexPath.row];
-    TgcpSpyDetailVC *dvc = [[TgcpSpyDetailVC alloc] init];
+    AovSpyEntry *e = [self currentList][indexPath.row];
+    AovSpyDetailVC *dvc = [[AovSpyDetailVC alloc] init];
     dvc.titleText = [NSString stringWithFormat:@"[%@] %@", e.tag, e.timestamp];
     dvc.bodyText = [NSString stringWithFormat:@"%@\n\n%@", e.summary, e.detailText ?: @""];
     [self.navigationController pushViewController:dvc animated:YES];
@@ -402,20 +426,18 @@ static NSString *TgcpFormatData(NSData *data) {
 
 @end
 
-@interface TgcpSpyFloatingController : NSObject
+@interface AovSpyFloatingController : NSObject
 @property (nonatomic, strong) UIButton *floatingBtn;
 + (instancetype)shared;
 - (void)install;
 @end
 
-@implementation TgcpSpyFloatingController
+@implementation AovSpyFloatingController
 
 + (instancetype)shared {
-    static TgcpSpyFloatingController *s = nil;
+    static AovSpyFloatingController *s = nil;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s = [[TgcpSpyFloatingController alloc] init];
-    });
+    dispatch_once(&onceToken, ^{ s = [[AovSpyFloatingController alloc] init]; });
     return s;
 }
 
@@ -439,16 +461,16 @@ static NSString *TgcpFormatData(NSData *data) {
             [self install];
             return;
         }
-        if ([win viewWithTag:kTgcpSpyBtnTag]) return;
+        if ([win viewWithTag:kAovSpyBtnTag]) return;
 
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = kTgcpSpyBtnTag;
-        btn.frame = CGRectMake(16, 120, 56, 36);
-        btn.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.85];
+        btn.tag = kAovSpyBtnTag;
+        btn.frame = CGRectMake(16, 90, 56, 36);
+        btn.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.9];
         btn.layer.cornerRadius = 18;
         btn.layer.borderWidth = 1.5;
         btn.layer.borderColor = [UIColor whiteColor].CGColor;
-        [btn setTitle:@"SPY" forState:UIControlStateNormal];
+        [btn setTitle:@"AOV" forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
         [btn addTarget:self action:@selector(onTapBtn) forControlEvents:UIControlEventTouchUpInside];
 
@@ -471,11 +493,9 @@ static NSString *TgcpFormatData(NSData *data) {
 - (void)onTapBtn {
     UIWindow *win = [self activeKeyWindow];
     UIViewController *top = win.rootViewController;
-    while (top.presentedViewController) {
-        top = top.presentedViewController;
-    }
+    while (top.presentedViewController) top = top.presentedViewController;
     if (!top) return;
-    TgcpSpyViewerVC *vc = [[TgcpSpyViewerVC alloc] init];
+    AovSpyViewerVC *vc = [[AovSpyViewerVC alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     [top presentViewController:nav animated:YES completion:nil];
@@ -616,12 +636,102 @@ static int safe_rebind_symbols(struct rebinding rebindings[], size_t nel) {
     return 0;
 }
 
+#pragma mark - App Action Hooks (Unity Touch, UI, File Write)
+
+static void aov_swizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    if (!cls || !sel) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    if (origOut) *origOut = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+}
+
+static void (*orig_UIWindow_sendEvent)(id, SEL, UIEvent *) = NULL;
+static void hook_UIWindow_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    if (event.type == UIEventTypeTouches) {
+        for (UITouch *t in event.allTouches) {
+            if (t.phase == UITouchPhaseBegan) {
+                // Ignore taps on our own floating SPY button
+                if (t.view && t.view.tag == kAovSpyBtnTag) break;
+                CGPoint pt = [t locationInView:self];
+                AovSpyEntry *e = [[AovSpyEntry alloc] init];
+                e.timestamp = AovNowString();
+                e.tag = @"TOUCH";
+                e.summary = [NSString stringWithFormat:@"Chạm màn hình (%.0f, %.0f)", pt.x, pt.y];
+                e.detailText = [NSString stringWithFormat:@"Tọa độ: x=%.1f, y=%.1f\nView: %@",
+                                pt.x, pt.y, NSStringFromClass([t.view class]) ?: @"-"];
+                [[AovSpyStore shared] addActionEntry:e];
+                break;
+            }
+        }
+    }
+    if (orig_UIWindow_sendEvent) orig_UIWindow_sendEvent(self, _cmd, event);
+}
+
+static BOOL (*orig_UIApp_sendAction)(id, SEL, SEL, id, id, UIEvent *) = NULL;
+static BOOL hook_UIApp_sendAction(id self, SEL _cmd, SEL action, id target, id sender, UIEvent *event) {
+    if ([sender isKindOfClass:[UIView class]] && ((UIView *)sender).tag != kAovSpyBtnTag) {
+        AovSpyEntry *e = [[AovSpyEntry alloc] init];
+        e.timestamp = AovNowString();
+        e.tag = @"UI";
+        e.summary = [NSString stringWithFormat:@"%@ -> %@", NSStringFromClass([target class]) ?: @"-", NSStringFromSelector(action)];
+        e.detailText = [NSString stringWithFormat:@"Sender: %@\nAction: %@", sender, NSStringFromSelector(action)];
+        [[AovSpyStore shared] addActionEntry:e];
+    }
+    return orig_UIApp_sendAction ? orig_UIApp_sendAction(self, _cmd, action, target, sender, event) : NO;
+}
+
+static void (*orig_UIVC_viewDidAppear)(id, SEL, BOOL) = NULL;
+static void hook_UIVC_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_UIVC_viewDidAppear) orig_UIVC_viewDidAppear(self, _cmd, animated);
+    NSString *clsName = NSStringFromClass([self class]) ?: @"";
+    if (![clsName hasPrefix:@"AovSpy"] && ![clsName hasPrefix:@"UIInputWindow"] && ![clsName hasPrefix:@"UICompatibility"]) {
+        AovSpyEntry *e = [[AovSpyEntry alloc] init];
+        e.timestamp = AovNowString();
+        e.tag = @"UI";
+        e.summary = [NSString stringWithFormat:@"Mở màn hình: %@", clsName];
+        e.detailText = [NSString stringWithFormat:@"UIViewController: %@", self];
+        [[AovSpyStore shared] addActionEntry:e];
+    }
+}
+
+static BOOL (*orig_NSData_writeToFile)(id, SEL, NSString *, BOOL) = NULL;
+static BOOL hook_NSData_writeToFile(id self, SEL _cmd, NSString *path, BOOL atomically) {
+    BOOL ok = orig_NSData_writeToFile ? orig_NSData_writeToFile(self, _cmd, path, atomically) : NO;
+    if (ok && path && ![path containsString:@"TgcpSpyLogs"] && ![path containsString:@"aov_spy_"]) {
+        NSString *ext = path.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"bytes"] || [ext isEqualToString:@"json"] || [ext isEqualToString:@"txt"] || [ext isEqualToString:@"bin"]) {
+            NSData *d = (NSData *)self;
+            AovSpyEntry *e = [[AovSpyEntry alloc] init];
+            e.timestamp = AovNowString();
+            e.tag = @"FILE";
+            e.summary = [NSString stringWithFormat:@"Ghi %@ (%luB)", path.lastPathComponent, (unsigned long)d.length];
+            e.detailText = [NSString stringWithFormat:@"Path: %@\n\n%@", path, AovFormatData(d)];
+            [[AovSpyStore shared] addActionEntry:e];
+        }
+    }
+    return ok;
+}
+
 #pragma mark - Socket & HTTP Hooks
 
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 static ssize_t (*orig_send)(int, const void *, size_t, int) = NULL;
 static ssize_t (*orig_recv)(int, void *, size_t, int) = NULL;
+static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static ssize_t (*orig_recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *) = NULL;
 static uint8_t g_game_fds[4096] = {0};
+
+static void record_sock_pkt(const char *tag, int fd, const void *buf, ssize_t len) {
+    if (!buf || len <= 0) return;
+    NSData *cp = [NSData dataWithBytes:buf length:MIN((size_t)len, (size_t)1024)];
+    AovSpyEntry *e = [[AovSpyEntry alloc] init];
+    e.timestamp = AovNowString();
+    e.tag = [NSString stringWithUTF8String:tag];
+    e.summary = [NSString stringWithFormat:@"fd=%d len=%zd", fd, len];
+    e.detailText = AovHexDump((const uint8_t *)cp.bytes, cp.length, 512);
+    [[AovSpyStore shared] addSocketEntry:e];
+}
 
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
     if (addr && addr->sa_family == AF_INET && fd >= 0 && fd < 4096) {
@@ -631,12 +741,12 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
         inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip));
         if (port != 80 && port != 443 && port != 53) {
             g_game_fds[fd] = 1;
-            TgcpSpyEntry *e = [[TgcpSpyEntry alloc] init];
-            e.timestamp = TgcpNowString();
+            AovSpyEntry *e = [[AovSpyEntry alloc] init];
+            e.timestamp = AovNowString();
             e.tag = @"CONN";
-            e.summary = [NSString stringWithFormat:@"%s:%u (fd=%d)", ip, port, fd];
+            e.summary = [NSString stringWithFormat:@"Sảnh AoV %s:%u (fd=%d)", ip, port, fd];
             e.detailText = e.summary;
-            [[TgcpSpyStore shared] addSocketEntry:e];
+            [[AovSpyStore shared] addSocketEntry:e];
         } else {
             g_game_fds[fd] = 0;
         }
@@ -645,49 +755,41 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) 
 }
 
 static ssize_t hook_send(int fd, const void *buf, size_t len, int flags) {
-    if (fd >= 0 && fd < 4096 && g_game_fds[fd] && buf && len > 0) {
-        NSData *cp = [NSData dataWithBytes:buf length:MIN(len, (size_t)1024)];
-        TgcpSpyEntry *e = [[TgcpSpyEntry alloc] init];
-        e.timestamp = TgcpNowString();
-        e.tag = @"SEND";
-        e.summary = [NSString stringWithFormat:@"fd=%d len=%zu", fd, len];
-        e.detailText = TgcpHexDump((const uint8_t *)cp.bytes, cp.length, 512);
-        [[TgcpSpyStore shared] addSocketEntry:e];
-    }
+    if (fd >= 0 && fd < 4096 && g_game_fds[fd] && buf && len > 0) record_sock_pkt("SEND", fd, buf, (ssize_t)len);
     return orig_send ? orig_send(fd, buf, len, flags) : -1;
 }
 
 static ssize_t hook_recv(int fd, void *buf, size_t len, int flags) {
     ssize_t ret = orig_recv ? orig_recv(fd, buf, len, flags) : -1;
-    if (ret > 0 && fd >= 0 && fd < 4096 && g_game_fds[fd] && buf) {
-        NSData *cp = [NSData dataWithBytes:buf length:MIN((size_t)ret, (size_t)1024)];
-        TgcpSpyEntry *e = [[TgcpSpyEntry alloc] init];
-        e.timestamp = TgcpNowString();
-        e.tag = @"RECV";
-        e.summary = [NSString stringWithFormat:@"fd=%d len=%zd", fd, ret];
-        e.detailText = TgcpHexDump((const uint8_t *)cp.bytes, cp.length, 512);
-        [[TgcpSpyStore shared] addSocketEntry:e];
-    }
+    if (ret > 0 && fd >= 0 && fd < 4096 && g_game_fds[fd] && buf) record_sock_pkt("RECV", fd, buf, ret);
     return ret;
 }
 
-// Safe NSURLSession ObjC Swizzle
+static ssize_t hook_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *dest, socklen_t addrlen) {
+    if (fd >= 0 && fd < 4096 && g_game_fds[fd] && buf && len > 0) record_sock_pkt("SEND", fd, buf, (ssize_t)len);
+    return orig_sendto ? orig_sendto(fd, buf, len, flags, dest, addrlen) : -1;
+}
+
+static ssize_t hook_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src, socklen_t *addrlen) {
+    ssize_t ret = orig_recvfrom ? orig_recvfrom(fd, buf, len, flags, src, addrlen) : -1;
+    if (ret > 0 && fd >= 0 && fd < 4096 && g_game_fds[fd] && buf) record_sock_pkt("RECV", fd, buf, ret);
+    return ret;
+}
+
 static id (*orig_dataTaskReq)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)) = NULL;
 static id hook_dataTaskReq(id self, SEL _cmd, NSURLRequest *req, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
     NSString *urlStr = req.URL.absoluteString ?: @"(nil)";
     NSString *method = req.HTTPMethod ?: @"GET";
-    NSString *reqBody = TgcpFormatData(req.HTTPBody);
-    if (!handler) {
-        return orig_dataTaskReq(self, _cmd, req, nil);
-    }
+    NSString *reqBody = AovFormatData(req.HTTPBody);
+    if (!handler) return orig_dataTaskReq(self, _cmd, req, nil);
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *rsp, NSError *err) {
         NSInteger code = [rsp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)rsp).statusCode : 0;
-        TgcpSpyEntry *e = [[TgcpSpyEntry alloc] init];
-        e.timestamp = TgcpNowString();
+        AovSpyEntry *e = [[AovSpyEntry alloc] init];
+        e.timestamp = AovNowString();
         e.tag = @"HTTP";
         e.summary = [NSString stringWithFormat:@"%@ [%ld] %@", method, (long)code, urlStr];
-        e.detailText = [NSString stringWithFormat:@"Request:\n%@\n\nResponse:\n%@", reqBody, TgcpFormatData(data)];
-        [[TgcpSpyStore shared] addHttpEntry:e];
+        e.detailText = [NSString stringWithFormat:@"Request:\n%@\n\nResponse:\n%@", reqBody, AovFormatData(data)];
+        [[AovSpyStore shared] addHttpEntry:e];
         handler(data, rsp, err);
     };
     return orig_dataTaskReq(self, _cmd, req, wrap);
@@ -695,12 +797,12 @@ static id hook_dataTaskReq(id self, SEL _cmd, NSURLRequest *req, void (^handler)
 
 #pragma mark - Crash Logger
 
-static char sTgcpCrashPath[1024] = {0};
+static char sAovCrashPath[1024] = {0};
 static NSUncaughtExceptionHandler *sPrevExHandler = NULL;
 
-static void TgcpSignalHandler(int sig) {
-    if (sTgcpCrashPath[0]) {
-        int fd = open(sTgcpCrashPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+static void AovSignalHandler(int sig) {
+    if (sAovCrashPath[0]) {
+        int fd = open(sAovCrashPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             char hdr[64];
             int n = snprintf(hdr, sizeof(hdr), "=== FATAL SIGNAL %d ===\n", sig);
@@ -715,59 +817,66 @@ static void TgcpSignalHandler(int sig) {
     raise(sig);
 }
 
-static void TgcpExHandler(NSException *ex) {
-    if (sTgcpCrashPath[0]) {
+static void AovExHandler(NSException *ex) {
+    if (sAovCrashPath[0]) {
         NSString *rep = [NSString stringWithFormat:@"=== NSException: %@ ===\nReason: %@\n%@",
                          ex.name, ex.reason, [ex.callStackSymbols componentsJoinedByString:@"\n"]];
-        [rep writeToFile:[NSString stringWithUTF8String:sTgcpCrashPath] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [rep writeToFile:[NSString stringWithUTF8String:sAovCrashPath] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     if (sPrevExHandler) sPrevExHandler(ex);
 }
 
-static void TgcpInstallCrashLogger(void) {
+static void AovInstallCrashLogger(void) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp";
     NSString *dir = [docs stringByAppendingPathComponent:@"TgcpSpyLogs"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *crashPath = [dir stringByAppendingPathComponent:@"last_crash.txt"];
-    strlcpy(sTgcpCrashPath, crashPath.UTF8String, sizeof(sTgcpCrashPath));
+    strlcpy(sAovCrashPath, crashPath.UTF8String, sizeof(sAovCrashPath));
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:crashPath]) {
         NSString *prev = [NSString stringWithContentsOfFile:crashPath encoding:NSUTF8StringEncoding error:nil];
         if (prev.length > 0) {
-            TgcpSpyEntry *e = [[TgcpSpyEntry alloc] init];
-            e.timestamp = TgcpNowString();
+            AovSpyEntry *e = [[AovSpyEntry alloc] init];
+            e.timestamp = AovNowString();
             e.tag = @"CRASH";
             e.summary = @"Phát hiện crash ở lần chạy trước (nhấn để xem)";
             e.detailText = prev;
-            [[TgcpSpyStore shared] addSocketEntry:e];
+            [[AovSpyStore shared] addActionEntry:e];
         }
         [[NSFileManager defaultManager] removeItemAtPath:crashPath error:nil];
     }
 
     sPrevExHandler = NSGetUncaughtExceptionHandler();
-    NSSetUncaughtExceptionHandler(&TgcpExHandler);
+    NSSetUncaughtExceptionHandler(&AovExHandler);
     int sigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
-    for (int i = 0; i < 6; i++) signal(sigs[i], TgcpSignalHandler);
+    for (int i = 0; i < 6; i++) signal(sigs[i], AovSignalHandler);
 }
 
 #pragma mark - Constructor
 
 __attribute__((constructor))
-static void TgcpSnifferInit(void) {
-    TgcpInstallCrashLogger();
+static void AovSnifferInit(void) {
+    AovInstallCrashLogger();
 
-    Method m = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:));
-    if (m) {
-        orig_dataTaskReq = (id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))method_getImplementation(m);
-        method_setImplementation(m, (IMP)hook_dataTaskReq);
-    }
+    aov_swizzle([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:),
+                (IMP)hook_dataTaskReq, (IMP *)&orig_dataTaskReq);
+    aov_swizzle([UIWindow class], @selector(sendEvent:),
+                (IMP)hook_UIWindow_sendEvent, (IMP *)&orig_UIWindow_sendEvent);
+    aov_swizzle([UIApplication class], @selector(sendAction:to:from:forEvent:),
+                (IMP)hook_UIApp_sendAction, (IMP *)&orig_UIApp_sendAction);
+    aov_swizzle([UIViewController class], @selector(viewDidAppear:),
+                (IMP)hook_UIVC_viewDidAppear, (IMP *)&orig_UIVC_viewDidAppear);
+    aov_swizzle([NSData class], @selector(writeToFile:atomically:),
+                (IMP)hook_NSData_writeToFile, (IMP *)&orig_NSData_writeToFile);
 
     struct rebinding rebinds[] = {
         {"connect", (void *)hook_connect, (void **)&orig_connect},
         {"send", (void *)hook_send, (void **)&orig_send},
         {"recv", (void *)hook_recv, (void **)&orig_recv},
+        {"sendto", (void *)hook_sendto, (void **)&orig_sendto},
+        {"recvfrom", (void *)hook_recvfrom, (void **)&orig_recvfrom},
     };
     safe_rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
 
-    [[TgcpSpyFloatingController shared] install];
+    [[AovSpyFloatingController shared] install];
 }
