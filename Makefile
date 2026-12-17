@@ -14,7 +14,7 @@ netmon.o: netmon.mm fishhook.h
 
 $(TARGET): fishhook.o netmon.o
 	$(CXX) -arch arm64 -isysroot $(SDK) -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc \
-		-framework Foundation -install_name @rpath/$(TARGET) \
+		-framework Foundation -framework UIKit -install_name @rpath/$(TARGET) \
 		fishhook.o netmon.o -o $(TARGET)
 
 clean:
